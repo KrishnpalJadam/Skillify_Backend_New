@@ -264,17 +264,20 @@ export const createPublicAppointment = async ({ slug, body }) => {
     const assignedStaffIds = new Set();
     for (const item of body.items) {
       await ensureScopedService(salon.id, item.serviceId);
-      for (const staffId of item.staffUserIds) {
+      const staffIds = Array.isArray(item.staffUserIds) ? item.staffUserIds.filter(Boolean) : [];
+      for (const staffId of staffIds) {
         await ensureScopedStaffMembership(salon.id, staffId);
         assignedStaffIds.add(staffId);
       }
-      await checkStaffAvailability({
-        salonId: salon.id,
-        branchId,
-        staffMembershipIds: item.staffUserIds,
-        startAt: item.startAt,
-        endAt: item.endAt
-      });
+      if (staffIds.length > 0) {
+        await checkStaffAvailability({
+          salonId: salon.id,
+          branchId,
+          staffMembershipIds: staffIds,
+          startAt: item.startAt,
+          endAt: item.endAt
+        });
+      }
     }
 
     const appointment = await tx.appointment.create({
@@ -293,15 +296,22 @@ export const createPublicAppointment = async ({ slug, body }) => {
         approvalStatus: "APPROVED",
         isWalkIn: false,
         items: {
-          create: body.items.map((item) => ({
-            serviceId: item.serviceId,
-            startAt: new Date(item.startAt),
-            endAt: new Date(item.endAt),
-            notes: item.notes || null,
-            assignedStaff: {
-              create: item.staffUserIds.map((staffId) => ({ userSalonId: staffId }))
-            }
-          }))
+          create: body.items.map((item) => {
+            const staffIds = Array.isArray(item.staffUserIds) ? item.staffUserIds.filter(Boolean) : [];
+            return {
+              serviceId: item.serviceId,
+              startAt: new Date(item.startAt),
+              endAt: new Date(item.endAt),
+              notes: item.notes || null,
+              ...(staffIds.length > 0
+                ? {
+                    assignedStaff: {
+                      create: staffIds.map((staffId) => ({ userSalonId: staffId }))
+                    }
+                  }
+                : {})
+            };
+          })
         }
       },
       include: {

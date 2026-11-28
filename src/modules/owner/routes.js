@@ -2503,6 +2503,61 @@ ownerRouter.post("/settings", requireSalonPermission("settings", "edit"), valida
   res.status(201).json(row);
 });
 
+ownerRouter.get("/mini-web", requireSalonPermission("settings", "view"), async (req, res) => {
+  const [salon, setting, branches, categories, services, offers, recentBookings] = await Promise.all([
+    prisma.salon.findUnique({
+      where: { id: req.salonId },
+      select: { id: true, name: true, slug: true, phone: true, email: true, address: true, city: true, currency: true, logoUrl: true }
+    }),
+    prisma.salonSetting.findFirst({ where: { salonId: req.salonId, branchId: null } }),
+    prisma.branch.findMany({ where: { salonId: req.salonId, isActive: true }, orderBy: { createdAt: "asc" } }),
+    prisma.serviceCategory.findMany({ where: { salonId: req.salonId }, orderBy: { name: "asc" } }),
+    prisma.service.findMany({ where: { salonId: req.salonId, isActive: true }, include: { category: true, branch: true }, orderBy: { name: "asc" } }),
+    prisma.catalogOffer.findMany({ where: { salonId: req.salonId }, orderBy: { createdAt: "desc" } }),
+    prisma.appointment.findMany({
+      where: { salonId: req.salonId, bookingChannel: "ONLINE_PLACEHOLDER" },
+      include: { customer: true, branch: true, items: { include: { service: true } } },
+      orderBy: { createdAt: "desc" },
+      take: 20
+    })
+  ]);
+  const advanced = setting?.advancedSettings && typeof setting.advancedSettings === "object" ? setting.advancedSettings : {};
+  const miniWeb = advanced.miniWeb && typeof advanced.miniWeb === "object" ? advanced.miniWeb : {};
+  res.json({ salon, branches, categories, services, offers, recentBookings, miniWeb });
+});
+
+const saveMiniWebHandler = async (req, res) => {
+  const existing = await prisma.salonSetting.findFirst({ where: { salonId: req.salonId, branchId: null } });
+  const prevAdvanced = existing?.advancedSettings && typeof existing.advancedSettings === "object" ? existing.advancedSettings : {};
+  const nextMiniWeb = req.body && typeof req.body === "object" ? req.body : {};
+  const nextAdvanced = { ...prevAdvanced, miniWeb: nextMiniWeb };
+
+  if (existing) {
+    await prisma.salonSetting.update({
+      where: { id: existing.id },
+      data: { advancedSettings: nextAdvanced }
+    });
+  } else {
+    await prisma.salonSetting.create({
+      data: { salonId: req.salonId, branchId: null, advancedSettings: nextAdvanced }
+    });
+  }
+  await createAuditLog({
+    salonId: req.salonId,
+    actorUserId: req.user.userId,
+    actorMembershipId: req.user.membershipId,
+    module: "SETTINGS",
+    action: "MINI_WEB_UPDATED",
+    entityType: "SalonSetting",
+    entityId: existing?.id || req.salonId,
+    summary: "Mini Web (Styluxe Web) global content updated"
+  });
+  res.json({ ok: true, miniWeb: nextMiniWeb });
+};
+
+ownerRouter.put("/mini-web", requireSalonPermission("settings", "edit"), saveMiniWebHandler);
+ownerRouter.post("/mini-web", requireSalonPermission("settings", "edit"), saveMiniWebHandler);
+
 ownerRouter.get("/website/config", requireSalonPermission("settings", "view"), async (req, res) => {
   const salon = await prisma.salon.findUnique({
     where: { id: req.salonId },

@@ -900,11 +900,18 @@ export const schemas = {
       customerEmail: optionalEmailLike,
       branchId: idSchema,
       primaryStaffUserId: z.string().optional(),
+      title: optionalString,
       startAt: requiredDateString,
       endAt: requiredDateString,
       notes: optionalString,
       customerPreferences: optionalString,
-      items: z.array(appointmentServiceItemSchema).min(1)
+      items: z.array(z.object({
+        serviceId: idSchema,
+        staffUserIds: z.array(idSchema).default([]),
+        startAt: requiredDateString,
+        endAt: requiredDateString,
+        notes: optionalString
+      })).min(1)
     })
   }),
   ecommerceSettings: z.object({
