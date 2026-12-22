@@ -710,3 +710,529 @@ superAdminRouter.get("/audit-logs", asyncHandler(async (req, res) => {
 
   res.json(logs);
 }));
+
+// ==================== SUPER ADMIN FRANCHISE STORES & GLOBAL MINI WEB ====================
+
+const franchiseSlugify = (value) =>
+  String(value || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+
+const generateTempPassword = () => {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789@#";
+  let out = "Stx@";
+  for (let i = 0; i < 8; i += 1) {
+    out += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return out;
+};
+
+async function resolveFranchiseSalon(req) {
+  const salonId = req.query.salonId || req.body?.salonId;
+  const slug = req.query.slug || req.body?.slug;
+  if (salonId) {
+    const found = await prisma.salon.findUnique({ where: { id: String(salonId) } });
+    if (found) return found;
+  }
+  if (slug) {
+    const found = await prisma.salon.findUnique({ where: { slug: String(slug) } });
+    if (found) return found;
+  }
+  const byDefaultSlug = await prisma.salon.findUnique({ where: { slug: "skillify" } });
+  if (byDefaultSlug) return byDefaultSlug;
+  return prisma.salon.findFirst({ orderBy: { createdAt: "asc" } });
+}
+
+superAdminRouter.get("/franchise/mini-web", asyncHandler(async (req, res) => {
+  const salon = await resolveFranchiseSalon(req);
+  if (!salon) return res.status(404).json({ message: "No salon found" });
+
+  const [salons, setting, branches, categories, services] = await Promise.all([
+    prisma.salon.findMany({
+      select: { id: true, name: true, slug: true, city: true, status: true },
+      orderBy: { createdAt: "asc" }
+    }),
+    prisma.salonSetting.findFirst({ where: { salonId: salon.id, branchId: null } }),
+    prisma.branch.findMany({
+      where: { salonId: salon.id },
+      include: {
+        users: {
+          where: { isArchived: false },
+          include: { user: { select: { id: true, name: true, email: true, isActive: true } } },
+          orderBy: { id: "asc" }
+        }
+      },
+      orderBy: { createdAt: "asc" }
+    }),
+    prisma.serviceCategory.findMany({ where: { salonId: salon.id }, orderBy: { name: "asc" } }),
+    prisma.service.findMany({
+      where: { salonId: salon.id, isActive: true },
+      include: { category: true },
+      orderBy: { name: "asc" }
+    })
+  ]);
+
+  const adv = setting?.advancedSettings && typeof setting.advancedSettings === "object" ? setting.advancedSettings : {};
+  const miniWeb = adv.miniWeb && typeof adv.miniWeb === "object" ? adv.miniWeb : {};
+  const branchDetails = miniWeb.branchDetails && typeof miniWeb.branchDetails === "object" ? miniWeb.branchDetails : {};
+
+  const enrichedBranches = branches.map((b) => {
+    const manager =
+      b.users.find((m) => m.salonRole === "BRANCH_MANAGER" || m.salonRole === "SALON_OWNER") ||
+      b.users[0] ||
+      null;
+    const detail = branchDetails[b.id] || {};
+    return {
+      id: b.id,
+      salonId: b.salonId,
+      name: b.name,
+      phone: b.phone || "",
+      email: b.email || "",
+      address: b.address || "",
+      businessHours: b.businessHours || detail.hours || "9:30 AM – 9:30 PM",
+      weeklyOff: b.weeklyOff || "",
+      latitude: b.latitude != null ? Number(b.latitude) : (detail.latitude != null ? Number(detail.latitude) : null),
+      longitude: b.longitude != null ? Number(b.longitude) : (detail.longitude != null ? Number(detail.longitude) : null),
+      isActive: b.isActive,
+      createdAt: b.createdAt,
+      detail,
+      owner: manager
+        ? {
+            membershipId: manager.id,
+            userId: manager.user?.id || null,
+            name: manager.user?.name || "",
+            email: manager.user?.email || "",
+            phone: manager.phone || "",
+            role: manager.salonRole,
+            isActive: manager.user?.isActive !== false
+          }
+        : null
+    };
+  });
+
+  res.json({
+    salon: {
+      id: salon.id,
+      name: salon.name,
+      slug: salon.slug,
+      phone: salon.phone || "",
+      email: salon.email || "",
+      address: salon.address || "",
+      city: salon.city || ""
+    },
+    salons,
+    branches: enrichedBranches,
+    categories,
+    services,
+    miniWeb
+  });
+}));
+
+superAdminRouter.put("/franchise/mini-web", asyncHandler(async (req, res) => {
+  const salon = await resolveFranchiseSalon(req);
+  if (!salon) return res.status(404).json({ message: "No salon found" });
+
+  const payload = req.body && typeof req.body === "object" ? req.body : {};
+  const existing = await prisma.salonSetting.findFirst({
+    where: { salonId: salon.id, branchId: null }
+  });
+  const prevAdv = existing?.advancedSettings && typeof existing.advancedSettings === "object" ? existing.advancedSettings : {};
+  const prevGen = prevAdv.genericSettings && typeof prevAdv.genericSettings === "object" ? prevAdv.genericSettings : {};
+
+  const nextAdv = {
+    ...prevAdv,
+    miniWeb: payload,
+    genericSettings: {
+      ...prevGen,
+      miniWeb: payload
+    }
+  };
+
+  if (existing) {
+    await prisma.salonSetting.update({
+      where: { id: existing.id },
+      data: { advancedSettings: nextAdv }
+    });
+  } else {
+    await prisma.salonSetting.create({
+      data: {
+        salonId: salon.id,
+        branchId: null,
+        advancedSettings: nextAdv
+      }
+    });
+  }
+
+  res.json({ ok: true, salonSlug: salon.slug, miniWeb: payload });
+}));
+
+superAdminRouter.post("/franchise/stores", asyncHandler(async (req, res) => {
+  const salon = await resolveFranchiseSalon(req);
+  if (!salon) return res.status(404).json({ message: "No salon found" });
+
+  const {
+    name,
+    slug,
+    phone,
+    whatsappNumber,
+    email,
+    address,
+    locality,
+    city,
+    state,
+    country,
+    pincode,
+    businessHours,
+    weeklyOff,
+    latitude,
+    longitude,
+    mapUrl,
+    coverImage,
+    facilities,
+    description,
+    ownerName,
+    ownerEmail,
+    ownerPhone,
+    ownerPassword
+  } = req.body || {};
+
+  if (!name || !String(name).trim()) {
+    return res.status(400).json({ message: "Store name is required" });
+  }
+  if (!ownerName || !String(ownerName).trim() || !ownerEmail || !String(ownerEmail).trim()) {
+    return res.status(400).json({ message: "Franchise owner name and email are required" });
+  }
+
+  const cleanOwnerEmail = String(ownerEmail).trim().toLowerCase();
+  const plainPassword = String(ownerPassword || "").trim() || generateTempPassword();
+  const passwordHash = await bcrypt.hash(plainPassword, 10);
+  const parsedLat = latitude !== "" && latitude != null && !Number.isNaN(Number(latitude)) ? Number(latitude) : null;
+  const parsedLng = longitude !== "" && longitude != null && !Number.isNaN(Number(longitude)) ? Number(longitude) : null;
+  const cleanSlug = franchiseSlugify(slug || name);
+  const cleanHours = String(businessHours || "9:30 AM – 9:30 PM").trim();
+
+  const result = await prisma.$transaction(async (tx) => {
+    const branch = await tx.branch.create({
+      data: {
+        salonId: salon.id,
+        name: String(name).trim(),
+        phone: String(phone || whatsappNumber || "").trim() || null,
+        email: String(email || cleanOwnerEmail).trim() || null,
+        address: String(address || "").trim() || null,
+        businessHours: cleanHours,
+        weeklyOff: String(weeklyOff || "").trim() || null,
+        latitude: parsedLat,
+        longitude: parsedLng,
+        isActive: true
+      }
+    });
+
+    let user = await tx.user.findUnique({ where: { email: cleanOwnerEmail } });
+    if (user) {
+      user = await tx.user.update({
+        where: { id: user.id },
+        data: {
+          name: String(ownerName).trim(),
+          passwordHash,
+          isActive: true,
+          passwordSetupRequired: false
+        }
+      });
+    } else {
+      user = await tx.user.create({
+        data: {
+          name: String(ownerName).trim(),
+          email: cleanOwnerEmail,
+          passwordHash,
+          systemRole: "SALON_STAFF",
+          isActive: true,
+          passwordSetupRequired: false
+        }
+      });
+    }
+
+    const membership = await tx.userSalon.upsert({
+      where: { userId_salonId: { userId: user.id, salonId: salon.id } },
+      update: {
+        salonRole: "BRANCH_MANAGER",
+        branchId: branch.id,
+        phone: String(ownerPhone || whatsappNumber || phone || "").trim() || null,
+        roleTitle: "Franchise Owner",
+        isArchived: false,
+        permissions: defaultOwnerPermissions
+      },
+      create: {
+        userId: user.id,
+        salonId: salon.id,
+        salonRole: "BRANCH_MANAGER",
+        branchId: branch.id,
+        phone: String(ownerPhone || whatsappNumber || phone || "").trim() || null,
+        roleTitle: "Franchise Owner",
+        permissions: defaultOwnerPermissions
+      }
+    });
+
+    const setting = await tx.salonSetting.findFirst({ where: { salonId: salon.id, branchId: null } });
+    const prevAdv = setting?.advancedSettings && typeof setting.advancedSettings === "object" ? setting.advancedSettings : {};
+    const prevMiniWeb = prevAdv.miniWeb && typeof prevAdv.miniWeb === "object" ? prevAdv.miniWeb : {};
+    const prevBranchDetails = prevMiniWeb.branchDetails && typeof prevMiniWeb.branchDetails === "object" ? prevMiniWeb.branchDetails : {};
+
+    const detailRecord = {
+      slug: cleanSlug,
+      locality: String(locality || city || name).trim(),
+      city: String(city || "").trim(),
+      state: String(state || "").trim(),
+      country: String(country || "India").trim(),
+      pincode: String(pincode || "").trim(),
+      phone: String(phone || "").trim(),
+      whatsappNumber: String(whatsappNumber || phone || "").trim(),
+      email: String(email || cleanOwnerEmail).trim(),
+      hours: cleanHours,
+      weeklyOff: String(weeklyOff || "").trim(),
+      latitude: parsedLat,
+      longitude: parsedLng,
+      mapUrl: String(mapUrl || "").trim(),
+      coverImage: String(coverImage || "").trim(),
+      description: String(description || "").trim(),
+      facilities: Array.isArray(facilities)
+        ? facilities
+        : String(facilities || "")
+            .split(",")
+            .map((f) => f.trim())
+            .filter(Boolean)
+    };
+
+    const nextMiniWeb = {
+      ...prevMiniWeb,
+      branchDetails: {
+        ...prevBranchDetails,
+        [branch.id]: detailRecord
+      }
+    };
+
+    const nextAdv = {
+      ...prevAdv,
+      miniWeb: nextMiniWeb,
+      genericSettings: {
+        ...(prevAdv.genericSettings && typeof prevAdv.genericSettings === "object" ? prevAdv.genericSettings : {}),
+        miniWeb: nextMiniWeb
+      }
+    };
+
+    if (setting) {
+      await tx.salonSetting.update({ where: { id: setting.id }, data: { advancedSettings: nextAdv } });
+    } else {
+      await tx.salonSetting.create({ data: { salonId: salon.id, branchId: null, advancedSettings: nextAdv } });
+    }
+
+    return { branch, user, membership, detailRecord };
+  });
+
+  const loginUrl = process.env.FRANCHISE_PANEL_URL || "http://localhost:5173/login";
+  res.status(201).json({
+    branch: result.branch,
+    detail: result.detailRecord,
+    credentials: {
+      ownerName: result.user.name,
+      email: result.user.email,
+      password: plainPassword,
+      branchId: result.branch.id,
+      branchName: result.branch.name,
+      loginUrl
+    }
+  });
+}));
+
+superAdminRouter.patch("/franchise/stores/:branchId", asyncHandler(async (req, res) => {
+  const salon = await resolveFranchiseSalon(req);
+  if (!salon) return res.status(404).json({ message: "No salon found" });
+
+  const existingBranch = await prisma.branch.findFirst({
+    where: { id: req.params.branchId, salonId: salon.id }
+  });
+  if (!existingBranch) return res.status(404).json({ message: "Store not found" });
+
+  const {
+    name,
+    slug,
+    phone,
+    whatsappNumber,
+    email,
+    address,
+    locality,
+    city,
+    state,
+    country,
+    pincode,
+    businessHours,
+    weeklyOff,
+    latitude,
+    longitude,
+    mapUrl,
+    coverImage,
+    facilities,
+    description,
+    isActive
+  } = req.body || {};
+
+  const parsedLat = latitude !== "" && latitude != null && !Number.isNaN(Number(latitude)) ? Number(latitude) : existingBranch.latitude;
+  const parsedLng = longitude !== "" && longitude != null && !Number.isNaN(Number(longitude)) ? Number(longitude) : existingBranch.longitude;
+
+  const updatedBranch = await prisma.branch.update({
+    where: { id: existingBranch.id },
+    data: {
+      ...(name !== undefined ? { name: String(name).trim() } : {}),
+      ...(phone !== undefined ? { phone: String(phone).trim() || null } : {}),
+      ...(email !== undefined ? { email: String(email).trim() || null } : {}),
+      ...(address !== undefined ? { address: String(address).trim() || null } : {}),
+      ...(businessHours !== undefined ? { businessHours: String(businessHours).trim() || null } : {}),
+      ...(weeklyOff !== undefined ? { weeklyOff: String(weeklyOff).trim() || null } : {}),
+      ...(latitude !== undefined ? { latitude: parsedLat } : {}),
+      ...(longitude !== undefined ? { longitude: parsedLng } : {}),
+      ...(isActive !== undefined ? { isActive: Boolean(isActive) } : {})
+    }
+  });
+
+  const setting = await prisma.salonSetting.findFirst({ where: { salonId: salon.id, branchId: null } });
+  const prevAdv = setting?.advancedSettings && typeof setting.advancedSettings === "object" ? setting.advancedSettings : {};
+  const prevMiniWeb = prevAdv.miniWeb && typeof prevAdv.miniWeb === "object" ? prevAdv.miniWeb : {};
+  const prevBranchDetails = prevMiniWeb.branchDetails && typeof prevMiniWeb.branchDetails === "object" ? prevMiniWeb.branchDetails : {};
+  const prevDetail = prevBranchDetails[existingBranch.id] || {};
+
+  const nextDetail = {
+    ...prevDetail,
+    ...(slug !== undefined ? { slug: franchiseSlugify(slug || updatedBranch.name) } : {}),
+    ...(locality !== undefined ? { locality: String(locality).trim() } : {}),
+    ...(city !== undefined ? { city: String(city).trim() } : {}),
+    ...(state !== undefined ? { state: String(state).trim() } : {}),
+    ...(country !== undefined ? { country: String(country).trim() } : {}),
+    ...(pincode !== undefined ? { pincode: String(pincode).trim() } : {}),
+    ...(phone !== undefined ? { phone: String(phone).trim() } : {}),
+    ...(whatsappNumber !== undefined ? { whatsappNumber: String(whatsappNumber).trim() } : {}),
+    ...(email !== undefined ? { email: String(email).trim() } : {}),
+    ...(businessHours !== undefined ? { hours: String(businessHours).trim() } : {}),
+    ...(weeklyOff !== undefined ? { weeklyOff: String(weeklyOff).trim() } : {}),
+    ...(latitude !== undefined ? { latitude: parsedLat != null ? Number(parsedLat) : null } : {}),
+    ...(longitude !== undefined ? { longitude: parsedLng != null ? Number(parsedLng) : null } : {}),
+    ...(mapUrl !== undefined ? { mapUrl: String(mapUrl).trim() } : {}),
+    ...(coverImage !== undefined ? { coverImage: String(coverImage).trim() } : {}),
+    ...(description !== undefined ? { description: String(description).trim() } : {}),
+    ...(facilities !== undefined
+      ? {
+          facilities: Array.isArray(facilities)
+            ? facilities
+            : String(facilities || "")
+                .split(",")
+                .map((f) => f.trim())
+                .filter(Boolean)
+        }
+      : {})
+  };
+
+  const nextMiniWeb = {
+    ...prevMiniWeb,
+    branchDetails: {
+      ...prevBranchDetails,
+      [existingBranch.id]: nextDetail
+    }
+  };
+
+  const nextAdv = {
+    ...prevAdv,
+    miniWeb: nextMiniWeb,
+    genericSettings: {
+      ...(prevAdv.genericSettings && typeof prevAdv.genericSettings === "object" ? prevAdv.genericSettings : {}),
+      miniWeb: nextMiniWeb
+    }
+  };
+
+  if (setting) {
+    await prisma.salonSetting.update({ where: { id: setting.id }, data: { advancedSettings: nextAdv } });
+  } else {
+    await prisma.salonSetting.create({ data: { salonId: salon.id, branchId: null, advancedSettings: nextAdv } });
+  }
+
+  res.json({ branch: updatedBranch, detail: nextDetail });
+}));
+
+superAdminRouter.post("/franchise/stores/:branchId/reset-credentials", asyncHandler(async (req, res) => {
+  const salon = await resolveFranchiseSalon(req);
+  if (!salon) return res.status(404).json({ message: "No salon found" });
+
+  const branch = await prisma.branch.findFirst({
+    where: { id: req.params.branchId, salonId: salon.id },
+    include: {
+      users: {
+        where: { isArchived: false },
+        include: { user: true },
+        orderBy: { id: "asc" }
+      }
+    }
+  });
+  if (!branch) return res.status(404).json({ message: "Store not found" });
+
+  const existingMgr =
+    branch.users.find((m) => m.salonRole === "BRANCH_MANAGER" || m.salonRole === "SALON_OWNER") ||
+    branch.users[0] ||
+    null;
+
+  const ownerName = String(req.body?.ownerName || existingMgr?.user?.name || `${branch.name} Manager`).trim();
+  const ownerEmail = String(req.body?.ownerEmail || existingMgr?.user?.email || "").trim().toLowerCase();
+  if (!ownerEmail) {
+    return res.status(400).json({ message: "Please provide franchise owner email" });
+  }
+
+  const plainPassword = String(req.body?.ownerPassword || "").trim() || generateTempPassword();
+  const passwordHash = await bcrypt.hash(plainPassword, 10);
+
+  let user = await prisma.user.findUnique({ where: { email: ownerEmail } });
+  if (user) {
+    user = await prisma.user.update({
+      where: { id: user.id },
+      data: { name: ownerName, passwordHash, isActive: true, passwordSetupRequired: false }
+    });
+  } else {
+    user = await prisma.user.create({
+      data: {
+        name: ownerName,
+        email: ownerEmail,
+        passwordHash,
+        systemRole: "SALON_STAFF",
+        isActive: true,
+        passwordSetupRequired: false
+      }
+    });
+  }
+
+  await prisma.userSalon.upsert({
+    where: { userId_salonId: { userId: user.id, salonId: salon.id } },
+    update: {
+      salonRole: "BRANCH_MANAGER",
+      branchId: branch.id,
+      isArchived: false,
+      permissions: defaultOwnerPermissions
+    },
+    create: {
+      userId: user.id,
+      salonId: salon.id,
+      salonRole: "BRANCH_MANAGER",
+      branchId: branch.id,
+      roleTitle: "Franchise Owner",
+      permissions: defaultOwnerPermissions
+    }
+  });
+
+  const loginUrl = process.env.FRANCHISE_PANEL_URL || "http://localhost:5173/login";
+  res.json({
+    credentials: {
+      ownerName: user.name,
+      email: user.email,
+      password: plainPassword,
+      branchId: branch.id,
+      branchName: branch.name,
+      loginUrl
+    }
+  });
+}));
