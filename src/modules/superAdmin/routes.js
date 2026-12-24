@@ -776,6 +776,8 @@ superAdminRouter.get("/franchise/mini-web", asyncHandler(async (req, res) => {
 
   const adv = setting?.advancedSettings && typeof setting.advancedSettings === "object" ? setting.advancedSettings : {};
   const miniWeb = adv.miniWeb && typeof adv.miniWeb === "object" ? adv.miniWeb : {};
+  const hqTeam = adv.hqTeam && typeof adv.hqTeam === "object" ? adv.hqTeam : {};
+  const currentHqMeta = req.user?.id ? (hqTeam[req.user.id] || null) : null;
   const branchDetails = miniWeb.branchDetails && typeof miniWeb.branchDetails === "object" ? miniWeb.branchDetails : {};
 
   const enrichedBranches = branches.map((b) => {
@@ -826,7 +828,8 @@ superAdminRouter.get("/franchise/mini-web", asyncHandler(async (req, res) => {
     branches: enrichedBranches,
     categories,
     services,
-    miniWeb
+    miniWeb,
+    currentHqMember: currentHqMeta
   });
 }));
 
@@ -1284,4 +1287,160 @@ superAdminRouter.patch("/franchise/services/:serviceId", asyncHandler(async (req
     include: { category: true }
   });
   res.json(updated);
+}));
+
+// ==================== SUPER ADMIN HQ TEAM & PERMISSIONS ====================
+
+async function getHqTeamMeta(salonId) {
+  const setting = await prisma.salonSetting.findFirst({ where: { salonId, branchId: null } });
+  const adv = setting?.advancedSettings && typeof setting.advancedSettings === "object" ? setting.advancedSettings : {};
+  const hqTeam = adv.hqTeam && typeof adv.hqTeam === "object" ? adv.hqTeam : {};
+  return { setting, adv, hqTeam };
+}
+
+async function saveHqTeamMeta(salonId, setting, adv, nextHqTeam) {
+  const nextAdv = { ...adv, hqTeam: nextHqTeam };
+  if (setting) {
+    await prisma.salonSetting.update({ where: { id: setting.id }, data: { advancedSettings: nextAdv } });
+  } else {
+    await prisma.salonSetting.create({ data: { salonId, branchId: null, advancedSettings: nextAdv } });
+  }
+}
+
+superAdminRouter.get("/team", asyncHandler(async (req, res) => {
+  const salon = await resolveFranchiseSalon(req);
+  const { hqTeam } = salon ? await getHqTeamMeta(salon.id) : { hqTeam: {} };
+  const users = await prisma.user.findMany({
+    where: { systemRole: "SUPER_ADMIN" },
+    select: { id: true, name: true, email: true, isActive: true, createdAt: true },
+    orderBy: { createdAt: "asc" }
+  });
+
+  const members = users.map((u) => {
+    const meta = hqTeam[u.id] || {};
+    return {
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      status: u.isActive === false ? "inactive" : "active",
+      role: meta.role || "SUPER_ADMIN",
+      designation: meta.designation || "Super Administrator",
+      department: meta.department || "Headquarters",
+      phone: meta.phone || "",
+      permissions: meta.permissions || null,
+      createdAt: u.createdAt
+    };
+  });
+
+  res.json(members);
+}));
+
+superAdminRouter.post("/team", asyncHandler(async (req, res) => {
+  const salon = await resolveFranchiseSalon(req);
+  if (!salon) return res.status(404).json({ message: "No salon found" });
+
+  const { name, email, password, role, designation, department, phone, permissions, status } = req.body || {};
+  if (!name || !String(name).trim() || !email || !String(email).trim() || !password || String(password).length < 6) {
+    return res.status(400).json({ message: "Name, valid email, and password (min 6 chars) are required" });
+  }
+
+  const cleanEmail = String(email).trim().toLowerCase();
+  const passwordHash = await bcrypt.hash(String(password), 10);
+
+  const existing = await prisma.user.findUnique({ where: { email: cleanEmail } });
+  const user = existing
+    ? await prisma.user.update({
+        where: { id: existing.id },
+        data: {
+          name: String(name).trim(),
+          passwordHash,
+          systemRole: "SUPER_ADMIN",
+          isActive: status !== "inactive",
+          passwordSetupRequired: false
+        }
+      })
+    : await prisma.user.create({
+        data: {
+          name: String(name).trim(),
+          email: cleanEmail,
+          passwordHash,
+          systemRole: "SUPER_ADMIN",
+          isActive: status !== "inactive",
+          passwordSetupRequired: false
+        }
+      });
+
+  const { setting, adv, hqTeam } = await getHqTeamMeta(salon.id);
+  const nextHqTeam = {
+    ...hqTeam,
+    [user.id]: {
+      role: role || "STAFF",
+      designation: String(designation || "HQ Team Member").trim(),
+      department: String(department || "Operations").trim(),
+      phone: String(phone || "").trim(),
+      permissions: permissions || { overview: ["view"] }
+    }
+  };
+  await saveHqTeamMeta(salon.id, setting, adv, nextHqTeam);
+
+  res.status(201).json({
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    status: user.isActive === false ? "inactive" : "active",
+    ...nextHqTeam[user.id]
+  });
+}));
+
+superAdminRouter.patch("/team/:userId", asyncHandler(async (req, res) => {
+  const salon = await resolveFranchiseSalon(req);
+  if (!salon) return res.status(404).json({ message: "No salon found" });
+
+  const existing = await prisma.user.findUnique({ where: { id: req.params.userId } });
+  if (!existing) return res.status(404).json({ message: "Team member not found" });
+
+  const { name, password, role, designation, department, phone, permissions, status } = req.body || {};
+  const userUpdate = {};
+  if (name !== undefined && String(name).trim()) userUpdate.name = String(name).trim();
+  if (password && String(password).trim().length >= 6) {
+    userUpdate.passwordHash = await bcrypt.hash(String(password).trim(), 10);
+  }
+  if (status !== undefined) userUpdate.isActive = status !== "inactive";
+
+  const updated = Object.keys(userUpdate).length
+    ? await prisma.user.update({ where: { id: existing.id }, data: userUpdate })
+    : existing;
+
+  const { setting, adv, hqTeam } = await getHqTeamMeta(salon.id);
+  const prevMeta = hqTeam[existing.id] || {};
+  const nextMeta = {
+    role: role !== undefined ? role : (prevMeta.role || "SUPER_ADMIN"),
+    designation: designation !== undefined ? String(designation).trim() : (prevMeta.designation || "Super Administrator"),
+    department: department !== undefined ? String(department).trim() : (prevMeta.department || "Headquarters"),
+    phone: phone !== undefined ? String(phone).trim() : (prevMeta.phone || ""),
+    permissions: permissions !== undefined ? permissions : (prevMeta.permissions || null)
+  };
+  await saveHqTeamMeta(salon.id, setting, adv, { ...hqTeam, [existing.id]: nextMeta });
+
+  res.json({
+    id: updated.id,
+    name: updated.name,
+    email: updated.email,
+    status: updated.isActive === false ? "inactive" : "active",
+    ...nextMeta
+  });
+}));
+
+superAdminRouter.delete("/team/:userId", asyncHandler(async (req, res) => {
+  if (req.user?.id === req.params.userId) {
+    return res.status(400).json({ message: "You cannot deactivate your own active Super Admin account" });
+  }
+  const existing = await prisma.user.findUnique({ where: { id: req.params.userId } });
+  if (!existing) return res.status(404).json({ message: "Team member not found" });
+
+  await prisma.user.update({
+    where: { id: existing.id },
+    data: { isActive: false }
+  });
+  res.json({ ok: true, id: existing.id });
 }));
