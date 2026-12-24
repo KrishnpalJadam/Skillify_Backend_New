@@ -1236,3 +1236,52 @@ superAdminRouter.post("/franchise/stores/:branchId/reset-credentials", asyncHand
     }
   });
 }));
+
+superAdminRouter.patch("/franchise/stores/:branchId/status", asyncHandler(async (req, res) => {
+  const salon = await resolveFranchiseSalon(req);
+  if (!salon) return res.status(404).json({ message: "No salon found" });
+
+  const existing = await prisma.branch.findFirst({
+    where: { id: req.params.branchId, salonId: salon.id }
+  });
+  if (!existing) return res.status(404).json({ message: "Store not found" });
+
+  const updated = await prisma.branch.update({
+    where: { id: existing.id },
+    data: { isActive: Boolean(req.body?.isActive) }
+  });
+  res.json(updated);
+}));
+
+superAdminRouter.get("/franchise/enquiries", asyncHandler(async (req, res) => {
+  const salon = await resolveFranchiseSalon(req);
+  if (!salon) return res.json([]);
+
+  const enquiries = await prisma.enquiry.findMany({
+    where: { salonId: salon.id },
+    orderBy: { createdAt: "desc" },
+    take: 200
+  });
+  res.json(enquiries);
+}));
+
+superAdminRouter.patch("/franchise/services/:serviceId", asyncHandler(async (req, res) => {
+  const salon = await resolveFranchiseSalon(req);
+  if (!salon) return res.status(404).json({ message: "No salon found" });
+
+  const existing = await prisma.service.findFirst({
+    where: { id: req.params.serviceId, salonId: salon.id }
+  });
+  if (!existing) return res.status(404).json({ message: "Service not found" });
+
+  const updated = await prisma.service.update({
+    where: { id: existing.id },
+    data: {
+      ...(req.body?.isPublicVisible !== undefined ? { isPublicVisible: Boolean(req.body.isPublicVisible) } : {}),
+      ...(req.body?.price !== undefined ? { price: Number(req.body.price) } : {}),
+      ...(req.body?.name !== undefined ? { name: String(req.body.name).trim() } : {})
+    },
+    include: { category: true }
+  });
+  res.json(updated);
+}));
